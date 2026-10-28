@@ -32,6 +32,10 @@ class LocalModelServerError(RuntimeError):
     pass
 
 
+class RecoveryBackoff(LocalModelServerError):
+    pass
+
+
 class RuntimeFiles:
     def __init__(self, settings: ModelSettings | None = None, data_dir: Path | None = None) -> None:
         # QObject's cooperative initializer also visits this mixin without arguments.
@@ -407,7 +411,7 @@ class ManagedRuntime:
             except (OSError, ValueError, http.client.HTTPException, LocalModelServerError):
                 self.stop()
         if time.monotonic() < self.retry_at:
-            raise LocalModelServerError("模型恢复处于退避期，请稍后重试")
+            raise RecoveryBackoff("模型恢复处于退避期，请稍后重试")
         self.stop()
         error: Exception = LocalModelServerError("模型未能就绪")
         attempts = 0

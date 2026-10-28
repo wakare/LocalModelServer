@@ -12,7 +12,7 @@ import pytest
 
 from local_model_service.broker import RequestBroker, ServiceError
 from local_model_service.config import ModelSettings, ServiceSettings
-from local_model_service.runtime import LocalModelServerError, ManagedRuntime
+from local_model_service.runtime import LocalModelServerError, ManagedRuntime, RecoveryBackoff
 from local_model_service.server import ModelHTTPServer
 
 
@@ -23,6 +23,7 @@ class FakeRuntime:
         self.effective_alias = "test-model"
         self.loads = 0
         self.stops = 0
+        self.failures = []
 
     def ensure_ready(self, cancel, deadline) -> None:
         self.loads += 1
@@ -34,6 +35,7 @@ class FakeRuntime:
         self.process = None
 
     def mark_failed(self, reason) -> None:
+        self.failures.append(reason)
         self.stop()
 
     def describe(self) -> dict:
@@ -582,3 +584,70 @@ def test_total_deadline_cancels_an_active_upstream_and_releases_the_queue(tmp_pa
         backend.server_close()
         thread.join(2)
         backend_thread.join(2)
+
+
+def test_structured_output_failure_passes_through_without_stopping_the_model(tmp_path) -> None:
+    replies = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps(replies.pop(0)).encode()
+            self.send_response(502)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    backend_thread.start()
+    runtime = FakeRuntime()
+    runtime.port = backend.server_port
+    runtime.token = "test"
+    broker = RequestBroker(config(tmp_path), runtime)
+    server = ModelHTTPServer(broker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = {"model": "test-model", "messages": [{"role": "user", "content": "hello"}]}
+    try:
+        replies.append({"error": {"type": "structured_output_failed",
+                                  "code": "structured_output_failed",
+                                  "message": "model did not return valid JSON: Invalid escape"}})
+        status, body, _ = call_http(server, "/v1/chat/completions", request)
+        assert status == 502, body
+        error = json.loads(body)["error"]
+        assert error["code"] == "STRUCTURED_OUTPUT_FAILED"
+        assert "valid JSON" in error["message"]
+        assert runtime.stops == 0 and runtime.failures == []
+
+        replies.append({"error": {"type": "server_error", "message": "engine crashed"}})
+        status, body, _ = call_http(server, "/v1/chat/completions", request)
+        assert status == 502 and json.loads(body)["error"]["code"] == "BACKEND_REQUEST_FAILED"
+        assert runtime.stops == 1 and len(runtime.failures) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        broker.close()
+        backend.shutdown()
+        backend.server_close()
+        thread.join(2)
+        backend_thread.join(2)
+
+
+def test_requests_during_recovery_backoff_do_not_extend_it(tmp_path) -> None:
+    runtime = make_runtime(tmp_path)
+    runtime.mark_failed("engine crashed")
+    runtime.retry_at = retry_at = time.monotonic() + 60
+    with pytest.raises(RecoveryBackoff):
+        runtime.ensure_ready(threading.Event(), time.monotonic() + 2)
+    broker = RequestBroker(config(tmp_path), runtime)
+    try:
+        job = broker.submit({"model": runtime.effective_alias})
+        assert job.done.wait(2)
+        assert job.error.code == "BACKEND_UNAVAILABLE" and "退避" in str(job.error)
+        assert runtime.retry_at == retry_at and runtime.reason == "engine crashed"
+    finally:
+        broker.close()
