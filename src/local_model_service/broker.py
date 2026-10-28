@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 
 from local_model_service.config import ServiceSettings
-from local_model_service.runtime import LocalModelServerError, ManagedRuntime
+from local_model_service.runtime import LocalModelServerError, ManagedRuntime, RecoveryBackoff
 
 
 class ServiceError(RuntimeError):
@@ -48,6 +48,18 @@ class RequestJob:
             if self.upstream_socket:
                 with suppress(OSError):
                     self.upstream_socket.shutdown(socket.SHUT_RDWR)
+
+
+def _structured_output_failed(body: str) -> bool:
+    """Strata's answer when the model's reply did not pass the response_format check."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(error, dict) and "structured_output_failed" in (
+        error.get("code"),
+        error.get("type"),
+    )
 
 
 def _usage(chunk: dict) -> dict | None:
@@ -222,8 +234,14 @@ class RequestBroker:
                     self._execute(job)
                 except ServiceError as error:
                     job.error = error
-                    if error.status >= 500 and error.code not in {"REQUEST_EXPIRED"}:
+                    if error.status >= 500 and error.code not in {
+                        "REQUEST_EXPIRED",
+                        "STRUCTURED_OUTPUT_FAILED",
+                    }:
                         self.runtime.mark_failed(str(error))
+                except RecoveryBackoff as error:
+                    # Still backing off from an earlier failure: not a new one.
+                    job.error = ServiceError("BACKEND_UNAVAILABLE", str(error))
                 except TimeoutError as error:
                     job.error = ServiceError("INFERENCE_TIMEOUT", "模型推理超时", 504)
                     self.runtime.mark_failed(str(error))
@@ -282,6 +300,9 @@ class RequestBroker:
             response = connection.getresponse()
             if response.status != 200:
                 body = response.read(64 * 1024).decode("utf-8", errors="replace")
+                if _structured_output_failed(body):
+                    # The model is healthy; only this answer was not valid JSON.
+                    raise ServiceError("STRUCTURED_OUTPUT_FAILED", body, response.status)
                 if response.status >= 500:
                     self.runtime.stop()
                 raise ServiceError("BACKEND_REQUEST_FAILED", body, response.status)
