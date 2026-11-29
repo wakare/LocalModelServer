@@ -305,6 +305,9 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
                 self._json(200, {"status": "stopping"})
                 self.server.stop_event.set()
                 return
+            if path in {"/v1/keep-alive", "/keep-alive"}:
+                self._keep_alive()
+                return
             if path != "/v1/chat/completions":
                 raise ServiceError("NOT_FOUND", "接口不存在", 404)
             outcome = (499, "CLIENT_CLOSED")
@@ -368,6 +371,30 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
         finally:
             if path == "/v1/chat/completions":
                 self._record_history(record, outcome, job, began)
+
+    def _keep_alive(self) -> None:
+        """POST {"seconds": N, "load": true}: keep the model loaded N s from now (0 ends it), and
+        with load start loading a sleeping model now. For callers that know someone is about to
+        use it (a game being played), so the first request does not wait for a cold load."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise ServiceError("INVALID_REQUEST", "Content-Length 无效", 400) from error
+        if not 0 <= length <= 4096:
+            raise ServiceError("INVALID_REQUEST", "请求体超过限制", 413)
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ServiceError("INVALID_REQUEST", "请求体必须是 JSON", 400) from error
+        if not isinstance(body, dict):
+            raise ServiceError("INVALID_REQUEST", "请求体必须是 JSON 对象", 400)
+        seconds = body.get("seconds", self.server.broker.config.idle_seconds)
+        load = body.get("load", False)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
+            raise ServiceError("INVALID_REQUEST", "seconds 必须是非负数", 400)
+        if not isinstance(load, bool):
+            raise ServiceError("INVALID_REQUEST", "load 必须是布尔值", 400)
+        self._json(200, self.server.broker.keep_alive(seconds, load))
 
     def _record_history(self, record: dict, outcome: tuple, job, began: float) -> None:
         usage = (job.usage if job else None) or {}

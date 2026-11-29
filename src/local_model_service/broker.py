@@ -41,6 +41,7 @@ class RequestJob:
     connection: http.client.HTTPConnection | None = None
     upstream_socket: socket.socket | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    warm: bool = False  # keep_alive(load=True): only load the backend, send nothing to it
 
     def cancel(self) -> None:
         self.cancelled.set()
@@ -76,6 +77,9 @@ def _usage(chunk: dict) -> dict | None:
     return None
 
 
+MAX_KEEP_ALIVE_SECONDS = 4 * 3600
+
+
 class RequestBroker:
     """One event-driven worker, a bounded queue, and no inference while idle."""
 
@@ -89,6 +93,8 @@ class RequestBroker:
         self._closing = False
         self._accepting = True
         self._last_completed = time.monotonic()
+        # keep_alive(): the backend stays loaded until then even when idle (a game being played)
+        self._hold_until = 0.0
         self._thread = threading.Thread(target=self._run, name="inference-queue", daemon=True)
         self._thread.start()
 
@@ -137,13 +143,40 @@ class RequestBroker:
                 "accepting_requests": self._accepting and not self._closing,
                 "queue_capacity": self.config.queue_capacity,
                 "idle_seconds": self.config.idle_seconds,
-                "idle_unload_in_seconds": max(
-                    0,
-                    round(self.config.idle_seconds - (time.monotonic() - self._last_completed), 2),
-                )
+                "idle_unload_in_seconds": max(0, round(self._idle_remaining(), 2))
                 if self.runtime.process and self._active is None
                 else None,
+                "keep_alive_in_seconds": max(0, round(self._hold_until - time.monotonic(), 2)),
             }
+
+    def _idle_remaining(self) -> float:
+        now = time.monotonic()
+        return max(self.config.idle_seconds - (now - self._last_completed), self._hold_until - now)
+
+    def keep_alive(self, seconds: float, load: bool = False) -> dict:
+        """Keep the backend loaded for `seconds` from now (0 ends the hold; each call replaces
+        the last). With load, a sleeping backend starts loading now, ahead of the first request."""
+        seconds = max(0.0, min(float(seconds), MAX_KEEP_ALIVE_SECONDS))
+        with self._condition:
+            if self._closing or not self._accepting:
+                raise ServiceError("SERVICE_STOPPING", "服务正在停止")
+            now = time.monotonic()
+            self._hold_until = now + seconds if seconds else 0.0
+            loading = False
+            if load and self.runtime.process is None and self._active is None and not self._pending:
+                self._sequence += 1
+                job = RequestJob(
+                    {},
+                    -10,
+                    self._sequence,
+                    now + self.config.model.startup_timeout_seconds,
+                    warm=True,
+                )
+                self._pending.append(job)
+                loading = True
+            self._condition.notify_all()
+        logging.info("Keep-alive: %d s%s", seconds, ", loading the backend" if loading else "")
+        return {**self.status(), "loading": loading}
 
     def freeze_if_idle(self) -> None:
         with self._condition:
@@ -209,9 +242,7 @@ class RequestBroker:
                         if self.runtime.process is None:
                             self._condition.wait()
                         else:
-                            remaining = self.config.idle_seconds - (
-                                time.monotonic() - self._last_completed
-                            )
+                            remaining = self._idle_remaining()
                             if remaining <= 0:
                                 self.runtime.stop()
                                 logging.info("Idle timeout: backend unloaded")
@@ -268,6 +299,8 @@ class RequestBroker:
 
     def _execute(self, job: RequestJob) -> None:
         self.runtime.ensure_ready(job.cancelled, job.deadline)
+        if job.warm:
+            return
         job.identity = self.runtime.identity
         job.effective_model = self.runtime.effective_alias
         if job.expected_identity and job.expected_identity != job.identity:

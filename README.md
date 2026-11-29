@@ -181,6 +181,11 @@ print(result.choices[0].message.content)
 ```
 
 支持 `stream=True` 的 SSE 响应，也支持 `response_format` 等 llama.cpp 的 chat 参数。
+
+保持加载：`POST /v1/keep-alive`，请求体 `{"seconds": 1200, "load": true}`。模型从现在起至少保持加载
+`seconds` 秒（最多 4 小时，每次调用覆盖上一次，`0` 表示取消），空闲卸载要等保持时间和 `idle_seconds`
+都过了才发生；`load: true` 时如果模型在睡，就立刻开始加载，不等第一个请求。适合「有人马上要用」的调用方，
+例如游戏运行期间由朝凪定期调用。`/status` 的 `keep_alive_in_seconds` 显示剩余保持时间。
 当前只暴露 chat completions 推理接口，不提供模型下载、执行命令或任意文件访问接口。
 服务只绑定 `127.0.0.1`，拒绝浏览器 Origin 和非本机 Host；网页项目应由其本机后端调用。
 可通过 `api_key_env` 配置可选的 API key 环境变量；配置该变量但值为空时服务拒绝启动。
