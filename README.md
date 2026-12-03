@@ -58,6 +58,10 @@ Qwen3.8-27B Q4_K_M + DFlash2，16384 上下文，仍可在 dashboard 切回）�
 - **开启**：双击桌面入口。模型仍按需加载，开启服务不会占用模型显存。
 - **关闭服务**：dashboard 的「关闭服务」同时关闭网关与模型后端；网页随后显示离线。
   再次双击桌面入口即可重新开启。手动关闭不会取消下一次用户登录自启。
+- **看门狗**（2026-12-03）：计划任务「LocalModelService Watchdog」每分钟运行一次 `LocalModelService.exe watchdog`。
+  服务进程没了就重新启动；进程还在但 `/health` 连续 3 次没响应，就结束整个进程树再启动。用「关闭服务」或 `stop`
+  正常关闭时会删掉 `control.json`，看门狗看到没有这个文件就不会拉起。只在出事时写 `watchdog.log`。
+  注册或移除：`LocalModelService.exe --config <service.json> install-watchdog` / `uninstall-watchdog`。
 - **重启服务**：dashboard 的「重启服务」先停止旧实例，再启动新实例；页面会自动恢复。
 - **释放模型资源**：只卸载当前模型，保留本机接口。下一次计算请求会重新加载模型。
 - **选择模型**：从「选择模型」下拉框选择，然后点「使用此模型」。包含预设和资源目录
