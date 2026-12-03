@@ -19,6 +19,7 @@ from dataclasses import fields
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from local_model_service import watchdog
 from local_model_service.broker import RequestBroker
 from local_model_service.config import ModelSettings, ServiceSettings, default_service_dir
 from local_model_service.history import RequestHistory
@@ -390,6 +391,9 @@ def main(argv: list[str] | None = None) -> int:
         "install-shortcut",
         "install-startup",
         "uninstall-startup",
+        "watchdog",
+        "install-watchdog",
+        "uninstall-watchdog",
     ):
         commands.add_parser(command)
     arguments = parser.parse_args(argv)
@@ -422,6 +426,20 @@ def main(argv: list[str] | None = None) -> int:
             _connect_assistant(config, arguments.assistant_settings)
         elif arguments.command == "stop":
             stop(config, config_path)
+        elif arguments.command == "watchdog":
+            print(
+                watchdog.check(
+                    config_path.parent,
+                    probe=lambda: _http(config, "/health", timeout=watchdog.PROBE_TIMEOUT),
+                    launch=lambda: start(config, config_path),
+                    port_free=lambda: _port_available(config),
+                )
+            )
+        elif arguments.command in {"install-watchdog", "uninstall-watchdog"}:
+            watchdog.install_task(
+                _command(config_path, "watchdog"),
+                remove=arguments.command == "uninstall-watchdog",
+            )
         else:
             startup(config_path, remove=arguments.command == "uninstall-startup")
         return 0
