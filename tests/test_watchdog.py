@@ -95,3 +95,36 @@ def test_process_image_sees_this_process(tmp_path):
     import os
     assert watchdog.process_image(os.getpid()) in watchdog.IMAGES
     assert watchdog.process_image(2**22 + 3) is None
+
+
+def test_a_failed_restart_keeps_retrying_until_the_service_runs(tmp_path):
+    # 2026-12-03: the drive with the model was missing at boot, the first start failed, and the
+    # next checks saw no control.json and took it for a stop on purpose.
+    control(tmp_path)
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise RuntimeError("模型文件不存在")
+        control(tmp_path, pid=999)
+
+    def run():
+        return watchdog.check(
+            tmp_path, probe=lambda: None, launch=flaky,
+            image=lambda pid: None if pid == 1234 else "localmodelservice.exe",
+        )
+    assert run().startswith("restart failed")
+    assert run().startswith("restart failed")
+    assert run().startswith("restarted")
+    assert run() == "ok"
+    assert len(attempts) == 3
+    log = (tmp_path / "watchdog.log").read_text(encoding="utf-8").splitlines()
+    assert len(log) == 2 and "retrying" in log[0] and "started again" in log[1]
+
+
+def test_a_failed_start_at_login_is_retried(tmp_path):
+    watchdog.mark_failed_start(tmp_path, "Strata 模型文件不存在：E:/x.gguf")
+    calls = Calls()
+    assert calls.run(tmp_path).startswith("restarted") and calls.launched == 1
+    assert calls.run(tmp_path) == "stopped"  # the fake launch writes no control.json

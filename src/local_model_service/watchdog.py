@@ -10,6 +10,12 @@ scheduled task now runs `LocalModelService.exe watchdog` every minute; each run 
 - the process is there but /health has not answered for FAILS checks in a row: it hung, so its
   process tree (the model backend included) is killed and the service is started again.
 
+A start that fails (2026-12-03: after a boot the model's drive was not at E:, so `serve` stopped
+at "模型文件不存在") leaves {"pending": ...} in watchdog.json, and every later check tries again
+until the service runs; without control.json such a failure looked like a stop on purpose and
+nothing was retried. `serve` writes the same mark when it fails at start, so a failed start at
+login is retried too.
+
 Only events are written to watchdog.log, never the quiet checks.
 """
 from __future__ import annotations
@@ -82,32 +88,44 @@ def check(
     control_path = service_dir / "control.json"
     state_path = service_dir / "watchdog.json"
 
-    def failures(value: int | None = None) -> int:
-        if value is None:
-            try:
-                return int(json.loads(state_path.read_text(encoding="utf-8")).get("failures", 0))
-            except (OSError, ValueError, AttributeError):
-                return 0
+    def state() -> dict:
+        try:
+            value = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def save(value: dict) -> None:
         if value:
-            state_path.write_text(json.dumps({"failures": value}), encoding="utf-8")
+            state_path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
         else:
             with suppress(FileNotFoundError):
                 state_path.unlink()
+
+    def failures(value: int | None = None) -> int:
+        if value is None:
+            try:
+                return int(state().get("failures", 0))
+            except (TypeError, ValueError):
+                return 0
+        save({"failures": value} if value else {})
         return value
 
     def log(message: str) -> None:
         with suppress(OSError), (service_dir / "watchdog.log").open("a", encoding="utf-8") as out:
             out.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
 
-    def restart(reason: str) -> str:
+    def restart(reason: str, retry: bool = False) -> str:
         with suppress(FileNotFoundError):
             control_path.unlink()
-        failures(0)
         try:
             launch()
-        except Exception as error:  # the next check tries again
-            log(f"{reason}; start failed: {error}")
+        except Exception as error:  # pending: the next check tries again
+            if not retry:  # one line per outage, not one a minute
+                log(f"{reason}; start failed, retrying every minute: {error}")
+            save({"pending": reason, "error": str(error)[:500]})
             return f"restart failed: {error}"
+        save({})
         log(f"{reason}; started again")
         return f"restarted: {reason}"
 
@@ -115,6 +133,9 @@ def check(
         control = json.loads(control_path.read_text(encoding="utf-8"))
         pid = int(control["pid"])
     except FileNotFoundError:
+        pending = state().get("pending")
+        if pending:
+            return restart(str(pending), retry=True)
         failures(0)
         return "stopped"
     except (OSError, ValueError, KeyError, TypeError):
@@ -135,6 +156,15 @@ def check(
         return restart(f"process {pid} did not answer /health {count} times in a row ({error})")
     failures(0)
     return "ok"
+
+
+def mark_failed_start(service_dir: Path, error: object) -> None:
+    """`serve` could not start (no control.json was written): have the watchdog keep trying."""
+    with suppress(OSError):
+        (service_dir / "watchdog.json").write_text(
+            json.dumps({"pending": "start failed", "error": str(error)[:500]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
 
 def install_task(command: list[str], *, remove: bool = False) -> None:
