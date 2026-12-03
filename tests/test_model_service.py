@@ -651,3 +651,45 @@ def test_requests_during_recovery_backoff_do_not_extend_it(tmp_path) -> None:
         assert runtime.retry_at == retry_at and runtime.reason == "engine crashed"
     finally:
         broker.close()
+
+
+def test_keep_alive_loads_ahead_and_holds_the_model_past_idle(tmp_path) -> None:
+    runtime = FakeRuntime()
+    broker = RequestBroker(config(tmp_path, idle_seconds=0.05), runtime)
+    server = ModelHTTPServer(broker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, body, _ = call_http(server, "/v1/keep-alive", {"seconds": 0.4, "load": True})
+        assert status == 200 and json.loads(body)["loading"] is True
+        wait_for(lambda: runtime.loads == 1)
+        time.sleep(0.2)  # well past idle_seconds: the hold keeps it loaded
+        assert runtime.process is not None and runtime.stops == 0
+        assert json.loads(call_http(server, "/status")[1])["keep_alive_in_seconds"] > 0
+        wait_for(lambda: runtime.stops == 1)  # the hold ran out
+        # load while loaded or sleeping without load does not start anything
+        reply = json.loads(call_http(server, "/v1/keep-alive", {"seconds": 0})[1])
+        assert reply["loading"] is False
+        assert runtime.loads == 1
+    finally:
+        server.shutdown()
+        broker.close()
+
+
+def test_keep_alive_zero_ends_the_hold_and_bad_input_is_rejected(tmp_path) -> None:
+    runtime = FakeRuntime()
+    broker = RequestBroker(config(tmp_path, idle_seconds=0.05), runtime)
+    server = ModelHTTPServer(broker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert call_http(server, "/v1/keep-alive", {"seconds": 60, "load": True})[0] == 200
+        wait_for(lambda: runtime.loads == 1)
+        assert call_http(server, "/v1/keep-alive", {"seconds": 0})[0] == 200
+        wait_for(lambda: runtime.stops == 1)
+        assert call_http(server, "/v1/keep-alive", {"seconds": -1})[0] == 400
+        assert call_http(server, "/v1/keep-alive", {"seconds": "x"})[0] == 400
+        assert call_http(server, "/v1/keep-alive", {"load": "yes"})[0] == 400
+    finally:
+        server.shutdown()
+        broker.close()
