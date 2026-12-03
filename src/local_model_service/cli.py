@@ -180,7 +180,12 @@ def serve(config: ServiceSettings, config_path: Path) -> None:
         format="%(asctime)s %(levelname)s %(message)s",
         force=True,
     )
-    runtime = ManagedRuntime(config, service_dir)
+    try:
+        runtime = ManagedRuntime(config, service_dir)
+    except Exception as error:
+        # e.g. the model's drive is not there yet at boot: the watchdog retries every minute
+        watchdog.mark_failed_start(service_dir, error)
+        raise
     broker = RequestBroker(config, runtime)
     server = None
     control_path = service_dir / "control.json"
