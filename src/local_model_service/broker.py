@@ -178,6 +178,23 @@ class RequestBroker:
         logging.info("Keep-alive: %d s%s", seconds, ", loading the backend" if loading else "")
         return {**self.status(), "loading": loading}
 
+    def sleep(self) -> dict:
+        """Unload the backend now and end any keep-alive hold, for a caller that needs the GPU for
+        something else (朝凪's 4090 experiment mode, 2026-12-08). Refused while a request runs or
+        waits; the next request loads the model again."""
+        with self._condition:
+            if self._closing or not self._accepting:
+                raise ServiceError("SERVICE_STOPPING", "服务正在停止")
+            if self._active or self._pending:
+                raise ServiceError(
+                    "SERVICE_BUSY", "还有请求正在执行或排队，请完成后再释放模型", 409
+                )
+            self._hold_until = 0.0
+            self.runtime.stop()
+            self._condition.notify_all()
+        logging.info("Backend unloaded on request (sleep)")
+        return self.status()
+
     def freeze_if_idle(self) -> None:
         with self._condition:
             if self._active or self._pending:

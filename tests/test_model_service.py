@@ -693,3 +693,20 @@ def test_keep_alive_zero_ends_the_hold_and_bad_input_is_rejected(tmp_path) -> No
     finally:
         server.shutdown()
         broker.close()
+
+
+def test_sleep_unloads_now_and_ends_the_hold(tmp_path) -> None:
+    runtime = FakeRuntime()
+    broker = RequestBroker(config(tmp_path, idle_seconds=60), runtime)
+    server = ModelHTTPServer(broker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert call_http(server, "/v1/keep-alive", {"seconds": 600, "load": True})[0] == 200
+        wait_for(lambda: runtime.loads == 1 and not broker.status()["active"])
+        status, body, _ = call_http(server, "/v1/sleep", {})
+        assert status == 200 and json.loads(body)["keep_alive_in_seconds"] == 0
+        assert runtime.stops == 1 and runtime.process is None
+    finally:
+        server.shutdown()
+        broker.close()

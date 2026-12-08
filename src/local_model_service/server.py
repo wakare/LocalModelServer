@@ -308,6 +308,13 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
             if path in {"/v1/keep-alive", "/keep-alive"}:
                 self._keep_alive()
                 return
+            if path in {"/v1/sleep", "/sleep"}:
+                # POST: unload the model now (the GPU is needed elsewhere); 409 while busy.
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if 0 < length <= 4096:
+                    self.rfile.read(length)
+                self._json(200, self.server.broker.sleep())
+                return
             if path != "/v1/chat/completions":
                 raise ServiceError("NOT_FOUND", "接口不存在", 404)
             outcome = (499, "CLIENT_CLOSED")
