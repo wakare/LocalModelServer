@@ -18,7 +18,7 @@ from local_model_service import __version__
 from local_model_service.broker import RequestBroker, ServiceError
 from local_model_service.catalog import model_catalog, select_model
 from local_model_service.history import RequestHistory
-from local_model_service.runtime import LocalModelServerError, ManagedRuntime
+from local_model_service.runtime import LocalModelServerError, ManagedRuntime, extra_runtimes
 
 
 class ModelHTTPServer(ThreadingHTTPServer):
@@ -482,7 +482,10 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
             selected = select_model(self.server.broker.config, payload["id"])
             runtime = ManagedRuntime(selected, config_path.parent)
             self.server.broker.replace_runtime(
-                selected, runtime, lambda: selected.save(config_path)
+                selected,
+                runtime,
+                lambda: selected.save(config_path),
+                extra_runtimes(selected, config_path.parent),
             )
         except (ValueError, LocalModelServerError) as error:
             raise ServiceError("MODEL_UNAVAILABLE", str(error), 400) from error

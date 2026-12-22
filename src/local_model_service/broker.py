@@ -6,7 +6,7 @@ import logging
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -41,6 +41,7 @@ class RequestJob:
     connection: http.client.HTTPConnection | None = None
     upstream_socket: socket.socket | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    runtime: ManagedRuntime | None = None  # set by the broker: the model this request asked for
     warm: bool = False  # keep_alive(load=True): only load the backend, send nothing to it
 
     def cancel(self) -> None:
@@ -81,11 +82,20 @@ MAX_KEEP_ALIVE_SECONDS = 4 * 3600
 
 
 class RequestBroker:
-    """One event-driven worker, a bounded queue, and no inference while idle."""
+    """One event-driven worker, a bounded queue, and no inference while idle.
 
-    def __init__(self, config: ServiceSettings, runtime: ManagedRuntime) -> None:
+    `runtime` is the default model; `extras` are served when a request names them. The GPU holds
+    one model, so running a request for another one unloads the current one first."""
+
+    def __init__(
+        self,
+        config: ServiceSettings,
+        runtime: ManagedRuntime,
+        extras: Sequence[ManagedRuntime] = (),
+    ) -> None:
         self.config = config
         self.runtime = runtime
+        self.extras = list(extras)
         self._condition = threading.Condition()
         self._pending: list[RequestJob] = []
         self._active: RequestJob | None = None
@@ -98,6 +108,22 @@ class RequestBroker:
         self._thread = threading.Thread(target=self._run, name="inference-queue", daemon=True)
         self._thread.start()
 
+    def _loaded(self) -> ManagedRuntime | None:
+        return next((r for r in (self.runtime, *self.extras) if r.process is not None), None)
+
+    def _stop_backends(self, keep: ManagedRuntime | None = None) -> None:
+        for runtime in (self.runtime, *self.extras):
+            if runtime is not keep and (runtime.process is not None or runtime is self.runtime):
+                runtime.stop()
+
+    def _runtime_for(self, model: object) -> ManagedRuntime | None:
+        if model in {self.config.model.model, self.runtime.effective_alias}:
+            return self.runtime
+        for runtime in self.extras:
+            if model in {runtime.config.model.model, runtime.effective_alias}:
+                return runtime
+        return None
+
     def submit(
         self,
         payload: dict,
@@ -109,8 +135,8 @@ class RequestBroker:
         with self._condition:
             if self._closing or not self._accepting:
                 raise ServiceError("SERVICE_STOPPING", "服务正在停止")
-            model = payload.get("model")
-            if model not in {self.config.model.model, self.runtime.effective_alias}:
+            runtime = self._runtime_for(payload.get("model"))
+            if runtime is None:
                 raise ServiceError("MODEL_NOT_FOUND", "请求模型不属于当前服务配置", 404)
             retained = []
             for pending in self._pending:
@@ -130,6 +156,7 @@ class RequestBroker:
                 time.monotonic() + self.config.request_timeout_seconds,
                 expected_identity=expected_identity,
                 stream=stream,
+                runtime=runtime,
             )
             self._pending.append(job)
             self._condition.notify()
@@ -144,7 +171,7 @@ class RequestBroker:
                 "queue_capacity": self.config.queue_capacity,
                 "idle_seconds": self.config.idle_seconds,
                 "idle_unload_in_seconds": max(0, round(self._idle_remaining(), 2))
-                if self.runtime.process and self._active is None
+                if self._loaded() and self._active is None
                 else None,
                 "keep_alive_in_seconds": max(0, round(self._hold_until - time.monotonic(), 2)),
             }
@@ -163,13 +190,14 @@ class RequestBroker:
             now = time.monotonic()
             self._hold_until = now + seconds if seconds else 0.0
             loading = False
-            if load and self.runtime.process is None and self._active is None and not self._pending:
+            if load and self._loaded() is None and self._active is None and not self._pending:
                 self._sequence += 1
                 job = RequestJob(
                     {},
                     -10,
                     self._sequence,
                     now + self.config.model.startup_timeout_seconds,
+                    runtime=self.runtime,
                     warm=True,
                 )
                 self._pending.append(job)
@@ -190,7 +218,7 @@ class RequestBroker:
                     "SERVICE_BUSY", "还有请求正在执行或排队，请完成后再释放模型", 409
                 )
             self._hold_until = 0.0
-            self.runtime.stop()
+            self._stop_backends()
             self._condition.notify_all()
         logging.info("Backend unloaded on request (sleep)")
         return self.status()
@@ -210,18 +238,34 @@ class RequestBroker:
 
     def describe(self) -> dict:
         with self._condition:
-            return {**self.runtime.describe(), **self.status()}
+            # Identity and descriptor stay those of the default model; the process facts are those
+            # of whichever model holds the GPU (callers read "sleeping" as "the GPU is free").
+            described = self.runtime.describe()
+            loaded = self._loaded()
+            if loaded is not None and loaded is not self.runtime:
+                other = loaded.describe()
+                described.update({key: other[key] for key in ("state", "pid")})
+            return {
+                **described,
+                "loaded_model": loaded.effective_alias if loaded else None,
+                "extra_models": [runtime.effective_alias for runtime in self.extras],
+                **self.status(),
+            }
 
     def replace_runtime(
-        self, config: ServiceSettings, runtime: ManagedRuntime, persist: Callable[[], None]
+        self,
+        config: ServiceSettings,
+        runtime: ManagedRuntime,
+        persist: Callable[[], None],
+        extras: Sequence[ManagedRuntime] = (),
     ) -> None:
         with self._condition:
             if self._accepting or self._closing or self._active or self._pending:
                 raise ServiceError("SERVICE_BUSY", "模型切换需要暂停接收请求且队列为空", 409)
-            self.runtime.stop()
+            self._stop_backends()
             # If persistence fails, the original unloaded model remains usable.
             persist()
-            self.config, self.runtime = config, runtime
+            self.config, self.runtime, self.extras = config, runtime, list(extras)
             self._last_completed = time.monotonic()
             self._condition.notify_all()
             logging.info("Model selected: %s; backend remains unloaded", config.model.model)
@@ -232,7 +276,7 @@ class RequestBroker:
                 raise ServiceError(
                     "SERVICE_BUSY", "还有请求正在执行或排队，请完成后再释放模型", 409
                 )
-            self.runtime.stop()
+            self._stop_backends()
             self._condition.notify_all()
             logging.info("Backend unloaded by dashboard")
 
@@ -256,22 +300,28 @@ class RequestBroker:
             while True:
                 with self._condition:
                     while not self._pending and not self._closing:
-                        if self.runtime.process is None:
+                        if self._loaded() is None:
                             self._condition.wait()
                         else:
                             remaining = self._idle_remaining()
                             if remaining <= 0:
-                                self.runtime.stop()
+                                self._stop_backends()
                                 logging.info("Idle timeout: backend unloaded")
                             else:
                                 self._condition.wait(remaining)
                     if self._closing:
                         return
                     now = time.monotonic()
-                    # Aging lets background jobs eventually outrank new interactive jobs.
+                    # Aging lets background jobs eventually outrank new interactive jobs. Among
+                    # equals the loaded model goes first, so mixed traffic swaps less often.
+                    loaded = self._loaded()
                     job = min(
                         self._pending,
-                        key=lambda j: (-j.priority - int((now - j.submitted) / 5), j.sequence),
+                        key=lambda j: (
+                            -j.priority - int((now - j.submitted) / 5),
+                            loaded is not None and j.runtime is not loaded,
+                            j.sequence,
+                        ),
                     )
                     self._pending.remove(job)
                     self._active = job
@@ -286,13 +336,13 @@ class RequestBroker:
                         "REQUEST_EXPIRED",
                         "STRUCTURED_OUTPUT_FAILED",
                     }:
-                        self.runtime.mark_failed(str(error))
+                        job.runtime.mark_failed(str(error))
                 except RecoveryBackoff as error:
                     # Still backing off from an earlier failure: not a new one.
                     job.error = ServiceError("BACKEND_UNAVAILABLE", str(error))
                 except TimeoutError as error:
                     job.error = ServiceError("INFERENCE_TIMEOUT", "模型推理超时", 504)
-                    self.runtime.mark_failed(str(error))
+                    job.runtime.mark_failed(str(error))
                 except (
                     OSError,
                     ValueError,
@@ -300,11 +350,11 @@ class RequestBroker:
                     LocalModelServerError,
                 ) as error:
                     job.error = ServiceError("BACKEND_UNAVAILABLE", str(error))
-                    self.runtime.mark_failed(str(error))
+                    job.runtime.mark_failed(str(error))
                     logging.warning("Inference failed: %s", error)
                 except Exception as error:
                     job.error = ServiceError("INTERNAL_ERROR", str(error), 500)
-                    self.runtime.mark_failed(str(error))
+                    job.runtime.mark_failed(str(error))
                     logging.exception("Inference worker error")
                 finally:
                     job.done.set()
@@ -312,14 +362,16 @@ class RequestBroker:
                         self._active = None
                         self._last_completed = time.monotonic()
         finally:
-            self.runtime.stop()
+            self._stop_backends()
 
     def _execute(self, job: RequestJob) -> None:
-        self.runtime.ensure_ready(job.cancelled, job.deadline)
+        runtime = job.runtime
+        self._stop_backends(keep=runtime)
+        runtime.ensure_ready(job.cancelled, job.deadline)
         if job.warm:
             return
-        job.identity = self.runtime.identity
-        job.effective_model = self.runtime.effective_alias
+        job.identity = runtime.identity
+        job.effective_model = runtime.effective_alias
         if job.expected_identity and job.expected_identity != job.identity:
             raise ServiceError(
                 "MODEL_IDENTITY_CHANGED", "实际模型身份已变化，请重新获取模型信息", 409
@@ -327,8 +379,12 @@ class RequestBroker:
         if job.cancelled.is_set() or time.monotonic() >= job.deadline:
             raise ServiceError("REQUEST_EXPIRED", "请求已取消或超时", 504)
         payload = {**job.payload, "model": job.effective_model}
+        headroom = runtime.config.model.thinking_headroom_tokens
+        for name in ("max_tokens", "max_completion_tokens"):
+            if headroom and isinstance(payload.get(name), int) and payload[name] > 0:
+                payload[name] += headroom
         timeout = min(self.config.inference_timeout_seconds, job.deadline - time.monotonic())
-        connection = http.client.HTTPConnection("127.0.0.1", self.runtime.port, timeout=timeout)
+        connection = http.client.HTTPConnection("127.0.0.1", runtime.port, timeout=timeout)
         with job.lock:
             job.connection = connection
         response = None
@@ -344,7 +400,7 @@ class RequestBroker:
                 body=json.dumps(payload).encode(),
                 headers={
                     "Content-Type": "application/json",
-                    "Authorization": f"Bearer {self.runtime.token}",
+                    "Authorization": f"Bearer {runtime.token}",
                 },
             )
             response = connection.getresponse()
@@ -354,7 +410,7 @@ class RequestBroker:
                     # The model is healthy; only this answer was not valid JSON.
                     raise ServiceError("STRUCTURED_OUTPUT_FAILED", body, response.status)
                 if response.status >= 500:
-                    self.runtime.stop()
+                    runtime.stop()
                 raise ServiceError("BACKEND_REQUEST_FAILED", body, response.status)
             if job.stream:
                 if "text/event-stream" not in response.getheader("Content-Type", ""):

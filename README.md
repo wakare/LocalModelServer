@@ -31,13 +31,29 @@ python -m venv .venv
 与原 Qwen 默认不思考一致；请求可自行设置 `reasoning_effort`。Strata 冷启动约 45 秒，常驻时占约 52 GB 内存与约 23.7 GB 显存，
 因此空闲卸载为 900 秒、单次推理超时 600 秒。dashboard 的「选择模型」可在 Strata 与 Qwen 预设之间切换。
 
+### 首选模型与可按名称调用的模型
+
+`service.json` 的 `model` 是首选模型，`extra_models` 里的每一项（字段与 `model` 相同）在请求写明其名称时提供服务。
+显存同时只放一个模型：请求指向另一个模型时，服务先卸载当前模型再加载，切换要等一次冷启动。优先级相同时先做完
+已加载模型的请求，减少来回切换。
+
+- `/v1/models` 仍只列出首选模型，所以按列表取模型的客户端（朝凪、阅读助手）自动跟随首选。
+- `/status` 的 `loaded_model` 是当前占用显存的模型，`extra_models` 是其他可调用的名称；`state` 和 `pid` 反映实际占用
+  显存的模型，`identity` 与 `descriptor` 始终属于首选模型。
+- dashboard 的「选择模型」里选「（可按名称调用）」的一项，会把它与首选对调，两者都继续可用。
+- `server_reasoning_effort`：请求没有指定时使用的思考强度。`thinking_headroom_tokens`：加到请求的 `max_tokens` 上，
+  给关不掉思考的模型留出思考空间，避免回答被截断。
+
+2026-12-22 起首选为 Muse Glimmer 1.5 30B Uncensored IQ4_XS（llama.cpp b13541 + DFlash2，96K 上下文，思考强度 low），
+Strata 上的 `qwen3.8-flash-next-iq3_s` 可按名称调用。
+
 ## 本机独立安装目录
 
 当前完整安装位于 `D:\Work\LocalModelService`：`app` 保存服务程序，`models` 保存模型权重，
 `runtimes` 保存 llama.cpp 运行时，根目录保存 `service.json`、私有控制凭证和日志。
 阅读助手仍保留自己的设置和数据库，通过原来的本机接口调用服务；Pi 的接口地址也不变。
 原模型目录中的 NLLB 也随权重迁移，阅读助手的翻译设置使用新的绝对路径。
-本机当前默认模型为 Strata 上的 Qwen3.8-Flash-Next IQ3_S（128k 上下文，2026-10-11 起；之前为
+2026-10-11 至 2026-12-22 的默认模型为 Strata 上的 Qwen3.8-Flash-Next IQ3_S（128k 上下文；之前为
 Qwen3.8-27B Q4_K_M + DFlash2，16384 上下文，仍可在 dashboard 切回）。
 迁移校验记录位于安装目录的 `migration` 子目录。
 旧模型与运行时已分别改名为原数据目录下的 `models.migrated-20261011`、

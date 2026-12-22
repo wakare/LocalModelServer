@@ -59,6 +59,32 @@ class ModelSettings:
     # "strata" runs Strata's own server from its run config instead of llama-server.
     backend: str = "llama"
     strata_config: str = ""
+    # Reasoning level for requests that name none ("" = the chat template's own default).
+    server_reasoning_effort: str = ""
+    # Added to each request's max_tokens: for a model that always thinks, the thinking would
+    # otherwise use up the room its callers meant for the answer.
+    thinking_headroom_tokens: int = 0
+
+
+def _validate_model(model: ModelSettings) -> None:
+    if not model.model.strip() or any(c in model.model for c in "\r\n"):
+        raise ValueError("模型别名无效")
+    if model.server_parallel_slots != 1:
+        raise ValueError("服务使用统一队列，backend parallel slots 必须为 1")
+    if model.startup_timeout_seconds <= 0:
+        raise ValueError("模型加载超时必须大于 0")
+    if model.backend not in BACKENDS:
+        raise ValueError("backend 必须是 " + "/".join(BACKENDS))
+    if model.strata_config and not Path(model.strata_config).is_absolute():
+        raise ValueError("strata_config 必须是绝对路径")
+    if model.backend == "strata" and not model.strata_config:
+        raise ValueError("Strata 后端需要 strata_config")
+    if model.server_context_size < 512:
+        raise ValueError("模型 context size 至少为 512")
+    if model.server_reasoning_effort and not model.server_reasoning_effort.isalpha():
+        raise ValueError("server_reasoning_effort 无效")
+    if not 0 <= model.thinking_headroom_tokens <= 32768:
+        raise ValueError("thinking_headroom_tokens 必须为 0–32768")
 
 
 @dataclass(slots=True)
@@ -75,6 +101,8 @@ class ServiceSettings:
     max_body_bytes: int = 4 * 1024 * 1024
     api_key_env: str = ""
     model: ModelSettings = field(default_factory=ModelSettings)
+    # Models served on request by name. `model` stays the default; only one is loaded at a time.
+    extra_models: list[ModelSettings] = field(default_factory=list)
 
     def validate(self) -> None:
         if self.host != "127.0.0.1":
@@ -96,20 +124,11 @@ class ServiceSettings:
             raise ValueError("restart_attempts 必须为 1–5")
         if not 1 <= self.max_body_bytes <= 16 * 1024 * 1024:
             raise ValueError("max_body_bytes 无效")
-        if not self.model.model.strip() or any(c in self.model.model for c in "\r\n"):
-            raise ValueError("模型别名无效")
-        if self.model.server_parallel_slots != 1:
-            raise ValueError("服务使用统一队列，backend parallel slots 必须为 1")
-        if self.model.startup_timeout_seconds <= 0:
-            raise ValueError("模型加载超时必须大于 0")
-        if self.model.backend not in BACKENDS:
-            raise ValueError("backend 必须是 " + "/".join(BACKENDS))
-        if self.model.strata_config and not Path(self.model.strata_config).is_absolute():
-            raise ValueError("strata_config 必须是绝对路径")
-        if self.model.backend == "strata" and not self.model.strata_config:
-            raise ValueError("Strata 后端需要 strata_config")
-        if self.model.server_context_size < 512:
-            raise ValueError("模型 context size 至少为 512")
+        for model in (self.model, *self.extra_models):
+            _validate_model(model)
+        names = [model.model for model in (self.model, *self.extra_models)]
+        if len(set(names)) != len(names):
+            raise ValueError("model 与 extra_models 的模型别名不能重复")
         if not self.assets_dir or not Path(self.assets_dir).is_absolute():
             raise ValueError("assets_dir 必须是模型资源的绝对路径")
 
@@ -117,6 +136,7 @@ class ServiceSettings:
     def load(cls, path: Path) -> ServiceSettings:
         raw = json.loads(path.read_text(encoding="utf-8"))
         raw["model"] = ModelSettings(**raw.get("model", {}))
+        raw["extra_models"] = [ModelSettings(**model) for model in raw.get("extra_models", [])]
         result = cls(**raw)
         result.validate()
         return result

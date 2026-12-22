@@ -24,7 +24,7 @@ from local_model_service.broker import RequestBroker
 from local_model_service.config import ModelSettings, ServiceSettings, default_service_dir
 from local_model_service.history import RequestHistory
 from local_model_service.presets import infer_local_model_preset, local_model_preset
-from local_model_service.runtime import ManagedRuntime, RuntimeFiles
+from local_model_service.runtime import ManagedRuntime, RuntimeFiles, extra_runtimes
 from local_model_service.server import ModelHTTPServer
 
 
@@ -186,7 +186,7 @@ def serve(config: ServiceSettings, config_path: Path) -> None:
         # e.g. the model's drive is not there yet at boot: the watchdog retries every minute
         watchdog.mark_failed_start(service_dir, error)
         raise
-    broker = RequestBroker(config, runtime)
+    broker = RequestBroker(config, runtime, extra_runtimes(config, service_dir))
     server = None
     control_path = service_dir / "control.json"
     try:

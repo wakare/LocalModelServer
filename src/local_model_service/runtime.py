@@ -220,6 +220,9 @@ class RuntimeFiles:
             "-fa",
             flash_attention,
         ]
+        effort = getattr(self.settings, "server_reasoning_effort", "").strip().lower()
+        if effort:
+            command.extend(("--reasoning-effort", effort))
         if draft_model_path is not None:
             speculative_type = self.settings.server_speculative_type.strip().lower()
             if speculative_type not in SPECULATIVE_TYPES or speculative_type == "none":
@@ -329,6 +332,10 @@ class ManagedRuntime:
         ):
             parameters.pop(name)
         parameters["model"] = self.effective_alias
+        for name in ("server_reasoning_effort", "thinking_headroom_tokens"):
+            # Unset is what every earlier configuration meant: keep those identities (and caches).
+            if not parameters[name]:
+                parameters.pop(name)
         draft = None if self.fallback else self.draft_path
         if draft is None:
             parameters.update(
@@ -548,6 +555,19 @@ class ManagedRuntime:
             self.retry_at = max(
                 self.retry_at, time.monotonic() + self.config.recovery_backoff_seconds
             )
+
+
+def extra_runtimes(config: ServiceSettings, service_dir: Path) -> list[ManagedRuntime]:
+    """One unloaded runtime per extra model; a broken one is skipped, the default still serves."""
+    runtimes = []
+    for model in config.extra_models:
+        try:
+            runtimes.append(
+                ManagedRuntime(replace(config, model=model, extra_models=[]), service_dir)
+            )
+        except (OSError, LocalModelServerError) as error:
+            logging.warning("Extra model %s is unavailable: %s", model.model, error)
+    return runtimes
 
 
 def strata_run_config(path: Path) -> dict:

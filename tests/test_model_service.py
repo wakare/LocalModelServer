@@ -21,6 +21,7 @@ class FakeRuntime:
         self.process = None
         self.identity = "a" * 64
         self.effective_alias = "test-model"
+        self.config = SimpleNamespace(model=ModelSettings(model="test-model"))
         self.loads = 0
         self.stops = 0
         self.failures = []
