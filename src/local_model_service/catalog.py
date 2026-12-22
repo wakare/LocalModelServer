@@ -36,6 +36,8 @@ def _preset_settings(config: ServiceSettings, preset: LocalModelPreset) -> Model
         server_draft_gpu_layers=preset.draft_gpu_layers,
         server_speculative_type=preset.speculative_type,
         server_draft_max_tokens=preset.draft_max_tokens,
+        server_reasoning_effort="",
+        thinking_headroom_tokens=0,
     )
 
 
@@ -92,10 +94,16 @@ def _choices(config: ServiceSettings) -> list[tuple[dict, ModelSettings]]:
             draft_model_path="",
             server_speculative_type="none",
             server_draft_max_tokens=0,
+            server_reasoning_effort="",
+            thinking_headroom_tokens=0,
         )
         choices.append((_entry("file:" + path.name, path.stem, settings, config), settings))
     strata = _strata_settings(config)
-    if strata is not None:
+    extra_names = {model.model for model in config.extra_models}
+    for model in config.extra_models:
+        entry = _entry("extra:" + model.model, model.model + "（可按名称调用）", model, config)
+        choices.append((entry, model))
+    if strata is not None and strata.model not in extra_names:
         name = f"Strata · {strata.model}"
         choices.append((_entry(STRATA_PRESET, name, strata, config), strata))
     return choices
@@ -121,6 +129,8 @@ def _strata_settings(config: ServiceSettings) -> ModelSettings | None:
         draft_model_path="",
         server_speculative_type="none",
         server_draft_max_tokens=0,
+        server_reasoning_effort="",
+        thinking_headroom_tokens=0,
     )
 
 
@@ -154,7 +164,12 @@ def select_model(config: ServiceSettings, selection_id: str) -> ServiceSettings:
             continue
         if not entry["available"]:
             raise ValueError("模型不可用，缺少：" + "、".join(entry["missing"]))
-        result = replace(config, model=settings)
+        extras = [model for model in config.extra_models if model.model != settings.model]
+        if len(extras) != len(config.extra_models):
+            extras.insert(
+                0, config.model
+            )  # An extra became the default: swap, so both stay served.
+        result = replace(config, model=settings, extra_models=extras)
         result.validate()
         return result
     raise ValueError("请选择列表中已安装的模型")

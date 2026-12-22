@@ -18,7 +18,7 @@ from local_model_service import __version__
 from local_model_service.broker import RequestBroker, ServiceError
 from local_model_service.catalog import model_catalog, select_model
 from local_model_service.history import RequestHistory
-from local_model_service.runtime import LocalModelServerError, ManagedRuntime
+from local_model_service.runtime import LocalModelServerError, ManagedRuntime, extra_runtimes
 
 
 class ModelHTTPServer(ThreadingHTTPServer):
@@ -236,18 +236,25 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
         if path in {"/health", "/v1/health", "/status", "/admin/status"}:
             self._json(200, metadata)
         elif path == "/v1/models":
+            models = [metadata]
+            # Reading assistants built before 2026-12-22 accept exactly one entry. Their query is
+            # the only one without a User-Agent, so they keep seeing just the default.
+            if self.headers.get("User-Agent"):
+                extras = self.server.broker.describe_extras()
+                models += [{**metadata, **described} for described in extras]
             self._json(
                 200,
                 {
                     "object": "list",
                     "data": [
                         {
-                            "id": metadata["requested_model"],
+                            "id": model["requested_model"],
                             "object": "model",
                             "created": int(self.server.started_at),
                             "owned_by": "local",
-                            "local_model_service": metadata,
+                            "local_model_service": model,
                         }
+                        for model in models
                     ],
                 },
             )
@@ -482,7 +489,10 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
             selected = select_model(self.server.broker.config, payload["id"])
             runtime = ManagedRuntime(selected, config_path.parent)
             self.server.broker.replace_runtime(
-                selected, runtime, lambda: selected.save(config_path)
+                selected,
+                runtime,
+                lambda: selected.save(config_path),
+                extra_runtimes(selected, config_path.parent),
             )
         except (ValueError, LocalModelServerError) as error:
             raise ServiceError("MODEL_UNAVAILABLE", str(error), 400) from error

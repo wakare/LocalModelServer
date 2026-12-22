@@ -131,7 +131,7 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;paddin
     $('gateway').className = 'badge' + (s.service_action ? ' loading' : '');
     $('gateway-label').textContent = s.service_action ? (s.service_action === 'restart' ? '重启中' : '关闭中') : '服务在线';
     $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour12:false,timeZone:'Asia/Tokyo'}) + ' JST';
-    $('model').textContent = s.effective_model;
+    $('model').textContent = s.effective_model + (s.loaded_model && s.loaded_model !== s.effective_model ? '（现在加载的是 ' + s.loaded_model + '）' : '');
     $('model-description').textContent = descriptions[s.state] || s.state;
     $('mode').textContent = s.fallback ? '已回退普通推理' : (s.descriptor.draft_file ? '草稿加速已配置' : '普通推理');
     $('identity').textContent = 'SHA256 ' + s.identity.slice(0,16) + '…';

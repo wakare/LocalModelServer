@@ -6,7 +6,7 @@ CUSTOM_LOCAL_MODEL_PRESET = "custom"
 DEFAULT_LOCAL_MODEL_PRESET = "qwen38_27b_q4_k_m_dflash2"
 SERVER_REASONING_MODES = ("auto", "off", "on")
 FLASH_ATTENTION_MODES = ("auto", "on", "off")
-SPECULATIVE_TYPES = ("none", "draft-dflash")
+SPECULATIVE_TYPES = ("none", "draft-dflash", "draft-dflash2")
 
 
 @dataclass(frozen=True, slots=True)
