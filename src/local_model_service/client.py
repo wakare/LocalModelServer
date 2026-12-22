@@ -27,7 +27,7 @@ def describe_service(
         http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     )
     connection = connection_type(parsed.hostname, parsed.port, timeout=3)
-    headers = {}
+    headers = {"User-Agent": f"local-model-service-client/{__version__}"}
     key = os.environ.get(api_key_env, "")
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -38,9 +38,13 @@ def describe_service(
             raise ModelIdentityError(f"模型服务身份查询失败：HTTP {response.status}")
         body = json.loads(response.read(1024 * 1024))
         models = body.get("data", [])
-        if len(models) != 1:
-            raise ModelIdentityError("模型服务必须返回唯一模型身份")
-        metadata = models[0].get("local_model_service", {})
+        if not models:
+            raise ModelIdentityError("模型服务没有返回模型身份")
+        # The first entry is the default; a caller that names a model gets that model's identity.
+        entry = models[0]
+        if not follow_selected:
+            entry = next((item for item in models if item.get("id") == model), entry)
+        metadata = entry.get("local_model_service", {})
         if metadata.get("service") != "local-model-service":
             raise ModelIdentityError("当前端点不是独立模型服务，请先启动 local-model-service")
         if not follow_selected and model not in {
@@ -51,7 +55,7 @@ def describe_service(
         if (
             not isinstance(metadata.get("requested_model"), str)
             or not metadata["requested_model"]
-            or models[0].get("id") != metadata["requested_model"]
+            or entry.get("id") != metadata["requested_model"]
             or metadata.get("effective_model")
             != metadata.get("descriptor", {}).get("effective_model")
         ):

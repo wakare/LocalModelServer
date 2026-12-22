@@ -14,6 +14,7 @@ from test_strata_backend import make_strata
 
 from local_model_service.broker import RequestBroker, ServiceError
 from local_model_service.catalog import model_catalog, select_model
+from local_model_service.client import ModelIdentityError, describe_service
 from local_model_service.config import ModelSettings, ServiceSettings
 from local_model_service.runtime import ManagedRuntime, RuntimeFiles, extra_runtimes
 from local_model_service.server import ModelHTTPServer
@@ -113,21 +114,6 @@ def test_a_failure_is_charged_to_the_model_that_failed(pair) -> None:
     broker._execute = fail
     assert broker.submit({"model": "other"}).done.wait(2)
     assert extra.failures == ["boom"] and default.failures == []
-
-
-def test_models_endpoint_still_lists_only_the_default(pair) -> None:
-    broker, *_ = pair
-    server = ModelHTTPServer(broker)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        _, body, _ = call_http(server, "/v1/models")
-        assert body.count(b'"object": "model"') == 1 or body.count(b'"object":"model"') == 1
-        assert b'"extra_models"' in body
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
 
 
 def dual(tmp_path) -> ServiceSettings:
@@ -237,3 +223,34 @@ def test_thinking_headroom_is_added_to_the_callers_limit(tmp_path, headroom, sen
         broker.close()
         backend.shutdown()
         backend.server_close()
+
+
+def test_models_endpoint_lists_every_model_default_first(tmp_path) -> None:
+    settings = replace(dual(tmp_path), port=0)
+    broker = RequestBroker(
+        settings, ManagedRuntime(settings, tmp_path), extra_runtimes(settings, tmp_path)
+    )
+    server = ModelHTTPServer(broker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    names = ["glimmer", "qwen3.8-flash-next-iq3_s"]
+
+    def listed(headers):
+        body = json.loads(call_http(server, "/v1/models", headers=headers)[1])
+        return [model["id"] for model in body["data"]]
+
+    try:
+        assert listed({"User-Agent": "python-httpx/0.28.1"}) == names
+        assert listed(None) == names[:1]  # an already packaged reading assistant
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        selected = describe_service(endpoint, "anything", follow_selected=True)
+        named = describe_service(endpoint, names[1])
+        assert (selected["requested_model"], named["requested_model"]) == tuple(names)
+        assert named["identity"] == broker.extras[0].identity != selected["identity"]
+        with pytest.raises(ModelIdentityError):
+            describe_service(endpoint, "unknown")
+    finally:
+        server.shutdown()
+        server.server_close()
+        broker.close()
+        thread.join(2)

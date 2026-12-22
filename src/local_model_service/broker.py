@@ -252,6 +252,10 @@ class RequestBroker:
                 **self.status(),
             }
 
+    def describe_extras(self) -> list[dict]:
+        with self._condition:
+            return [runtime.describe() for runtime in self.extras]
+
     def replace_runtime(
         self,
         config: ServiceSettings,
