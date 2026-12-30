@@ -162,6 +162,11 @@ def test_dual_config_round_trips_and_builds_both_backends(tmp_path) -> None:
     )
     assert command[command.index("--reasoning-effort") + 1] == "low"
     assert command[command.index("--spec-type") + 1] == "draft-dflash2"
+    assert "--reasoning-budget-message" not in command
+    told = replace(settings.model, server_reasoning_budget_message="Time is up.")
+    files = RuntimeFiles(told, tmp_path)
+    command = files.build_command(files.resolve_executable(), files.resolve_model_path())
+    assert command[command.index("--reasoning-budget-message") + 1] == "Time is up."
     settings.extra_models.append(replace(settings.model))
     with pytest.raises(ValueError, match="重复"):
         settings.validate()
@@ -254,3 +259,32 @@ def test_models_endpoint_lists_every_model_default_first(tmp_path) -> None:
         server.server_close()
         broker.close()
         thread.join(2)
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields", "budget"),
+    [
+        ({"thinking_budget_ratio": 0}, {"max_tokens": 16000}, None),
+        ({"thinking_budget_ratio": 0.66}, {"max_tokens": 16000}, 11911),
+        ({"thinking_budget_ratio": 0.66}, {}, None),
+        ({"thinking_budget_ratio": 0.66}, {"max_tokens": 1, "reasoning_budget_tokens": 500}, 500),
+        ({"thinking_budget_ratio": 0.66}, {"max_tokens": 1, "thinking_budget_tokens": 9}, None),
+        ({"thinking_budget_ratio": 0.66, "backend": "strata"}, {"max_tokens": 16000}, None),
+    ],
+)
+def test_thinking_is_capped_to_leave_room_for_the_answer(model, request_fields, budget) -> None:
+    from local_model_service.broker import _cap_thinking
+
+    payload = {"messages": [], **request_fields}
+    settings = SimpleNamespace(**{"backend": "llama", "thinking_headroom_tokens": 2048, **model})
+    if "max_tokens" in payload:
+        payload["max_tokens"] += settings.thinking_headroom_tokens
+    _cap_thinking(payload, settings)
+    assert payload.get("reasoning_budget_tokens") == budget
+
+
+def test_thinking_budget_ratio_must_be_below_one(tmp_path) -> None:
+    settings = dual(tmp_path)
+    settings.model.thinking_budget_ratio = 1
+    with pytest.raises(ValueError, match="thinking_budget_ratio"):
+        settings.validate()

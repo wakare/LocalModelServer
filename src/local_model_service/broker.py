@@ -383,10 +383,12 @@ class RequestBroker:
         if job.cancelled.is_set() or time.monotonic() >= job.deadline:
             raise ServiceError("REQUEST_EXPIRED", "请求已取消或超时", 504)
         payload = {**job.payload, "model": job.effective_model}
-        headroom = runtime.config.model.thinking_headroom_tokens
+        model = runtime.config.model
+        headroom = model.thinking_headroom_tokens
         for name in ("max_tokens", "max_completion_tokens"):
             if headroom and isinstance(payload.get(name), int) and payload[name] > 0:
                 payload[name] += headroom
+        _cap_thinking(payload, model)
         timeout = min(self.config.inference_timeout_seconds, job.deadline - time.monotonic())
         connection = http.client.HTTPConnection("127.0.0.1", runtime.port, timeout=timeout)
         with job.lock:
@@ -451,3 +453,26 @@ class RequestBroker:
             if response:
                 response.close()
             connection.close()
+
+
+_BUDGET_FIELDS = ("reasoning_budget_tokens", "thinking_budget_tokens")
+
+
+def _cap_thinking(payload: dict, model) -> None:
+    """Leave room for the answer: llama-server ends the thinking at this many tokens.
+
+    Without it a model that keeps re-checking can spend all of max_tokens thinking and
+    return an empty answer with finish_reason "length".
+    """
+    ratio = getattr(model, "thinking_budget_ratio", 0)
+    if not ratio or getattr(model, "backend", "llama") != "llama":
+        return
+    if any(field in payload for field in _BUDGET_FIELDS):
+        return
+    limits = [
+        payload[name]
+        for name in ("max_tokens", "max_completion_tokens")
+        if isinstance(payload.get(name), int) and payload[name] > 0
+    ]
+    if limits:
+        payload["reasoning_budget_tokens"] = int(min(limits) * ratio)

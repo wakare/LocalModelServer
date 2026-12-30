@@ -14,7 +14,7 @@
     "model_preset": "custom",
     "model": "muse-glimmer-1.5-30b-uncensored-iq4_xs",
     "model_path": "E:\\Models\\huggingface\\AtomicChat\\Muse-Glimmer-1.5-30B-Uncensored-GGUF\\Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf",
-    "server_executable": "D:\\Work\\Glimmer-trial\\llama-b13541\\llama-server.exe",
+    "server_executable": "D:\\Work\\Glimmer-trial\\llama-b13815\\llama-server.exe",
     "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
     "server_gpu_layers": 99,
     "server_context_size": 98304,
@@ -30,7 +30,9 @@
     "backend": "llama",
     "strata_config": "D:\\Work\\Strata-0.2.25\\terminal\\strata-iq3_s.json",
     "server_reasoning_effort": "low",
-    "thinking_headroom_tokens": 2048
+    "thinking_headroom_tokens": 2048,
+    "thinking_budget_ratio": 0.66,
+    "server_reasoning_budget_message": "\n\nTime is up. Stop thinking now and write the final answer using only what you have already confirmed."
   },
   "extra_models": [
     {

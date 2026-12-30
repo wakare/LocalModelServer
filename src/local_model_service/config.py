@@ -64,6 +64,12 @@ class ModelSettings:
     # Added to each request's max_tokens: for a model that always thinks, the thinking would
     # otherwise use up the room its callers meant for the answer.
     thinking_headroom_tokens: int = 0
+    # llama backend: cap the thinking at this share of the request's max_tokens (after the
+    # headroom), so a model that keeps re-checking still leaves room for its answer. 0 = no cap.
+    # A request that sets reasoning_budget_tokens or thinking_budget_tokens keeps its own.
+    thinking_budget_ratio: float = 0
+    # Said to the model when its thinking budget runs out (llama-server --reasoning-budget-message).
+    server_reasoning_budget_message: str = ""
 
 
 def _validate_model(model: ModelSettings) -> None:
@@ -85,6 +91,10 @@ def _validate_model(model: ModelSettings) -> None:
         raise ValueError("server_reasoning_effort 无效")
     if not 0 <= model.thinking_headroom_tokens <= 32768:
         raise ValueError("thinking_headroom_tokens 必须为 0–32768")
+    if not 0 <= model.thinking_budget_ratio < 1:
+        raise ValueError("thinking_budget_ratio 必须在 0 到 1 之间（不含 1）")
+    if any(c in model.server_reasoning_budget_message for c in "\0"):
+        raise ValueError("server_reasoning_budget_message 无效")
 
 
 @dataclass(slots=True)

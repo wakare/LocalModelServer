@@ -53,7 +53,7 @@ print(r.choices[0].message.content)
 
 ## 细节
 
-- **max_tokens**：按答案长度写即可。Glimmer 的思考也占额度，服务会自动多加 2048。用 high 或 xhigh 时自己再留大一些。
+- **max_tokens**：按答案长度写即可。Glimmer 的思考也占额度，服务会自动多加 2048。服务还会把 Glimmer 的思考限制在（加完 2048 后）max_tokens 的 66%，到了就让它停下写答案，所以长材料用 medium / high 也不会再思考占满、答案为空。想自己定思考上限时传 `reasoning_budget_tokens`，服务就不再改。不传 max_tokens 时没有这个限制。
   仍要检查 `finish_reason`，`length` 表示被截断。
 - **优先级**：请求头 `X-Request-Priority`，-10 到 10，默认 0。有人在等的用 10，后台批量用负数。正在执行的请求不会被抢占。
 - **标明来源**：请求头 `X-Client-Name: <项目名>`，控制台的请求记录里就能分清是谁调用的。只记元数据，不记内容。

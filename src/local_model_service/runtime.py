@@ -223,6 +223,9 @@ class RuntimeFiles:
         effort = getattr(self.settings, "server_reasoning_effort", "").strip().lower()
         if effort:
             command.extend(("--reasoning-effort", effort))
+        budget_message = getattr(self.settings, "server_reasoning_budget_message", "")
+        if budget_message:
+            command.extend(("--reasoning-budget-message", budget_message))
         if draft_model_path is not None:
             speculative_type = self.settings.server_speculative_type.strip().lower()
             if speculative_type not in SPECULATIVE_TYPES or speculative_type == "none":
@@ -332,7 +335,12 @@ class ManagedRuntime:
         ):
             parameters.pop(name)
         parameters["model"] = self.effective_alias
-        for name in ("server_reasoning_effort", "thinking_headroom_tokens"):
+        for name in (
+            "server_reasoning_effort",
+            "thinking_headroom_tokens",
+            "thinking_budget_ratio",
+            "server_reasoning_budget_message",
+        ):
             # Unset is what every earlier configuration meant: keep those identities (and caches).
             if not parameters[name]:
                 parameters.pop(name)
